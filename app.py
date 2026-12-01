@@ -1,105 +1,202 @@
 ﻿import streamlit as st
-import sqlite3
 import pandas as pd
-from datetime import datetime
+import gspread
+from google.oauth2.service_account import Credentials
+from datetime import datetime, date
 
-st.set_page_config(page_title="Gestión de Caja y Proveedores", layout="wide")
+st.set_page_config(page_title="El Jardín del Mate - Gestión", page_icon="🌿", layout="wide")
 
-conn = sqlite3.connect("gestion.db", check_same_thread=False)
-c = conn.cursor()
+# --- BLOQUEO POR CONTRASEÑA ---
+def verificar_acceso():
+    if st.session_state.get("autenticado", False):
+        return True
+    st.title("🔒 Acceso Privado - El Jardín del Mate")
+    clave = st.text_input("Ingresá la contraseña para continuar:", type="password")
+    if st.button("Ingresar", type="primary"):
+        if clave == st.secrets["password"]:
+            st.session_state["autenticado"] = True
+            st.rerun()
+        else:
+            st.error("Contraseña incorrecta.")
+    return False
 
-c.execute('''CREATE TABLE IF NOT EXISTS movimientos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fecha TEXT,
-    tipo TEXT,
-    concepto TEXT,
-    monto REAL,
-    proveedor TEXT
-)''')
+if not verificar_acceso():
+    st.stop()
 
-c.execute('''CREATE TABLE IF NOT EXISTS costos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    producto TEXT,
-    costo REAL,
-    proveedor TEXT,
-    ultima_actualizacion TEXT
-)''')
-conn.commit()
+# --- CONEXIÓN A GOOGLE SHEETS ---
+@st.cache_resource
+def conectar_sheets():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive"
+    ]
+    creds = Credentials.from_service_account_info(st.secrets["gcp_service_account"], scopes=scopes)
+    cliente = gspread.authorize(creds)
+    return cliente.open("Gestion_Caja")
 
-st.title("📊 Control de Caja, Costos y Proveedores")
+try:
+    libro = conectar_sheets()
+    hoja_mov = libro.worksheet("Movimientos")
+    hoja_costos = libro.worksheet("Costos")
+except Exception as e:
+    st.error(f"Error al conectar con Google Sheets. Verificá que la planilla 'Gestion_Caja' exista y esté compartida. Detalle: {e}")
+    st.stop()
 
-tab1, tab2, tab3 = st.tabs(["💰 Movimientos (Entradas/Salidas)", "🏷️ Costos Actualizados", "📋 Resumen y Historial"])
+ENCABEZADOS_MOV = ["ID", "Fecha", "Hora", "Tipo", "Producto", "Presentacion", "Cantidad", "Monto", "Canal", "Medio_Pago", "Detalle_Proveedor"]
+ENCABEZADOS_COSTOS = ["ID", "Producto", "Costo", "Proveedor", "Actualizado"]
 
+if not hoja_mov.row_values(1):
+    hoja_mov.append_row(ENCABEZADOS_MOV)
+if not hoja_costos.row_values(1):
+    hoja_costos.append_row(ENCABEZADOS_COSTOS)
+
+def cargar_df(hoja, columnas):
+    datos = hoja.get_all_records()
+    if not datos:
+        return pd.DataFrame(columns=columnas)
+    df = pd.DataFrame(datos)
+    for col in columnas:
+        if col not in df.columns:
+            df[col] = ""
+    return df
+
+# --- INTERFAZ PRINCIPAL ---
+st.title("🌿 Control de Caja, Ventas y Costos")
+
+tab1, tab2, tab3 = st.tabs(["💰 Registrar Movimiento", "📊 Resumen Diario y Mensual", "🏷️ Costos y Proveedores"])
+
+PRODUCTOS_LISTA = [
+    "Mix Matero",
+    "Mix Coco",
+    "Mix Digestivo",
+    "Mix Dulce",
+    "Mix Energético",
+    "Super Mate",
+    "Mix Detox",
+    "Super Cítrico",
+    "Rueda de 6 sabores",
+    "Otro (especificar)"
+]
+
+PRESENTACIONES_LISTA = [
+    "Bolsa 10x15",
+    "Bolsa 10x20",
+    "Pote 250cc",
+    "Pote 350cc",
+    "Tira x 5 bolsas",
+    "Rueda",
+    "Suelto / Granel",
+    "No aplica (Gasto/Insumo)"
+]
+
+# ==========================================
+# PESTAÑA 1: CARGA DE MOVIMIENTOS
+# ==========================================
 with tab1:
-    st.subheader("Registrar Movimiento")
-    with st.form("form_movimiento", clear_on_submit=True):
-        col1, col2 = st.columns(2)
-        with col1:
-            tipo = st.selectbox("Tipo de movimiento", ["Entrada", "Salida / Gasto"])
-            concepto = st.text_input("Concepto / Descripción")
-        with col2:
-            monto = st.number_input("Monto ($)", min_value=0.0, step=100.0, format="%.2f")
-            proveedor = st.text_input("Proveedor (opcional)")
-        
-        submitted = st.form_submit_button("Guardar Movimiento")
-        if submitted and concepto and monto > 0:
-            fecha_actual = datetime.now().strftime("%Y-%m-%d %H:%M")
-            c.execute("INSERT INTO movimientos (fecha, tipo, concepto, monto, proveedor) VALUES (?, ?, ?, ?, ?)",
-                      (fecha_actual, tipo, concepto, monto, proveedor))
-            conn.commit()
-            st.success("✅ Movimiento registrado correctamente.")
-
-with tab2:
-    st.subheader("Actualizar o Cargar Costo de Producto")
-    with st.form("form_costos", clear_on_submit=True):
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            prod = st.text_input("Producto / Insumo")
-        with col2:
-            costo_val = st.number_input("Costo Unitario ($)", min_value=0.0, step=50.0, format="%.2f")
-        with col3:
-            prov_costo = st.text_input("Proveedor")
-            
-        btn_costo = st.form_submit_button("Guardar / Actualizar Costo")
-        if btn_costo and prod and costo_val > 0:
-            fecha_act = datetime.now().strftime("%Y-%m-%d")
-            c.execute("SELECT id FROM costos WHERE LOWER(producto)=LOWER(?) AND LOWER(proveedor)=LOWER(?)", (prod, prov_costo))
-            existe = c.fetchone()
-            if existe:
-                c.execute("UPDATE costos SET costo=?, ultima_actualizacion=? WHERE id=?", (costo_val, fecha_act, existe[0]))
-            else:
-                c.execute("INSERT INTO costos (producto, costo, proveedor, ultima_actualizacion) VALUES (?, ?, ?, ?)",
-                          (prod, costo_val, prov_costo, fecha_act))
-            conn.commit()
-            st.success(f"✅ Costo de '{prod}' guardado.")
+    st.subheader("Cargar Entrada (Venta) o Salida (Gasto)")
+    
+    col_t1, col_t2 = st.columns(2)
+    with col_t1:
+        tipo = st.selectbox("Tipo de movimiento", ["Entrada (Venta)", "Salida / Gasto"])
+        fecha_mov = st.date_input("Fecha", value=date.today())
+    with col_t2:
+        medio_pago = st.selectbox("Medio de pago", ["Efectivo", "Transferencia / Mercado Pago"])
+        canal = st.selectbox("Canal / Origen", ["Venta Directa / Minorista", "Mayorista / Comercio", "Compra Insumos / Gasto Operativo"])
 
     st.divider()
-    st.subheader("Lista de Costos Vigentes")
-    df_costos = pd.read_sql_query("SELECT producto AS Producto, costo AS Costo, proveedor AS Proveedor, ultima_actualizacion AS Actualizado FROM costos ORDER BY producto", conn)
-    if not df_costos.empty:
-        buscar = st.text_input("🔍 Filtrar por producto o proveedor:")
-        if buscar:
-            df_costos = df_costos[
-                df_costos["Producto"].str.contains(buscar, case=False, na=False) |
-                df_costos["Proveedor"].str.contains(buscar, case=False, na=False)
+
+    col_p1, col_p2, col_p3 = st.columns(3)
+    with col_p1:
+        prod_sel = st.selectbox("Producto / Mix", PRODUCTOS_LISTA)
+        prod_otro = ""
+        if prod_sel == "Otro (especificar)":
+            prod_otro = st.text_input("Especificar producto o hierba (ej: Cedrón puro):")
+    with col_p2:
+        presentacion = st.selectbox("Presentación / Envase", PRESENTACIONES_LISTA)
+        cantidad = st.number_input("Cantidad (unidades)", min_value=0, step=1, value=1)
+    with col_p3:
+        monto = st.number_input("Monto Total ($)", min_value=0.0, step=100.0, format="%.2f")
+        detalle = st.text_input("Cliente / Proveedor / Nota (opcional)")
+
+    if st.button("Guardar Movimiento", type="primary", use_container_width=True):
+        producto_final = prod_otro.strip() if prod_sel == "Otro (especificar)" else prod_sel
+        if prod_sel == "Otro (especificar)" and not producto_final:
+            st.warning("Por favor, escribí el nombre del producto en el campo 'Especificar'.")
+        elif monto <= 0:
+            st.warning("El monto debe ser mayor a $0.")
+        else:
+            df_actual = cargar_df(hoja_mov, ENCABEZADOS_MOV)
+            nuevo_id = int(df_actual["ID"].max()) + 1 if not df_actual.empty and pd.to_numeric(df_actual["ID"], errors="coerce").notna().any() else 1
+            hora_actual = datetime.now().strftime("%H:%M")
+            fila = [
+                nuevo_id,
+                fecha_mov.strftime("%Y-%m-%d"),
+                hora_actual,
+                tipo,
+                producto_final,
+                presentacion,
+                int(cantidad),
+                float(monto),
+                canal,
+                medio_pago,
+                detalle
             ]
-        st.dataframe(df_costos, use_container_width=True, hide_index=True)
+            hoja_mov.append_row(fila)
+            st.success(f"✅ Registrado: {tipo} | {producto_final} ({cantidad} u.) por ${monto:,.2f}")
+
+# ==========================================
+# PESTAÑA 2: RESUMEN DIARIO, MENSUAL E HISTORIAL
+# ==========================================
+with tab2:
+    df_mov = cargar_df(hoja_mov, ENCABEZADOS_MOV)
+    
+    if df_mov.empty:
+        st.info("Todavía no hay movimientos cargados. Registrá el primero en la pestaña 'Registrar Movimiento'.")
     else:
-        st.info("Todavía no cargaste ningún costo.")
+        df_mov["Monto"] = pd.to_numeric(df_mov["Monto"], errors="coerce").fillna(0.0)
+        df_mov["Cantidad"] = pd.to_numeric(df_mov["Cantidad"], errors="coerce").fillna(0).astype(int)
+        df_mov["Fecha_dt"] = pd.to_datetime(df_mov["Fecha"], errors="coerce")
 
-with tab3:
-    df_mov = pd.read_sql_query("SELECT fecha AS Fecha, tipo AS Tipo, concepto AS Concepto, monto AS Monto, proveedor AS Proveedor FROM movimientos ORDER BY id DESC", conn)
-    if not df_mov.empty:
-        entradas = df_mov[df_mov["Tipo"] == "Entrada"]["Monto"].sum()
-        salidas = df_mov[df_mov["Tipo"] == "Salida / Gasto"]["Monto"].sum()
-        saldo = entradas - salidas
+        # --- BLOQUE 1: RESUMEN DEL DÍA ---
+        st.subheader("📅 Resumen por Día")
+        fecha_consulta = st.date_input("Seleccionar día a consultar:", value=date.today(), key="filtro_dia")
+        str_fecha = fecha_consulta.strftime("%Y-%m-%d")
+        df_dia = df_mov[df_mov["Fecha"] == str_fecha]
 
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Entradas Totales", f"")
-        m2.metric("Salidas / Gastos", f"")
-        m3.metric("Saldo Actual", f"")
+        ent_dia = df_dia[df_dia["Tipo"] == "Entrada (Venta)"]["Monto"].sum()
+        sal_dia = df_dia[df_dia["Tipo"] == "Salida / Gasto"]["Monto"].sum()
+        neto_dia = ent_dia - sal_dia
+        unid_dia = df_dia[df_dia["Tipo"] == "Entrada (Venta)"]["Cantidad"].sum()
+
+        d1, d2, d3, d4 = st.columns(4)
+        d1.metric("Entradas del Día", f"${ent_dia:,.2f}")
+        d2.metric("Salidas del Día", f"${sal_dia:,.2f}")
+        d3.metric("Balance del Día", f"${neto_dia:,.2f}")
+        d4.metric("Unidades Vendidas", f"{unid_dia} u.")
+
+        if not df_dia.empty:
+            with st.expander(f"Ver movimientos detallados del {str_fecha}", expanded=True):
+                st.dataframe(df_dia[ENCABEZADOS_MOV].sort_values(by="ID", ascending=False), use_container_width=True, hide_index=True)
 
         st.divider()
-        st.dataframe(df_mov, use_container_width=True, hide_index=True)
-    else:
-        st.info("Aún no hay movimientos registrados.")
+
+        # --- BLOQUE 2: RESUMEN MENSUAL ---
+        st.subheader("📆 Resumen Mensual y Ranking de Productos")
+        df_mov["Mes"] = df_mov["Fecha_dt"].dt.strftime("%Y-%m")
+        meses_disponibles = sorted(df_mov["Mes"].dropna().unique().tolist(), reverse=True)
+        
+        if meses_disponibles:
+            mes_sel = st.selectbox("Seleccionar Mes (Año-Mes):", meses_disponibles)
+            df_mes = df_mov[df_mov["Mes"] == mes_sel]
+
+            ent_mes = df_mes[df_mes["Tipo"] == "Entrada (Venta)"]["Monto"].sum()
+            sal_mes = df_mes[df_mes["Tipo"] == "Salida / Gasto"]["Monto"].sum()
+            neto_mes = ent_mes - sal_mes
+
+            efec_mes = df_mes[(df_mes["Tipo"] == "Entrada (Venta)") & (df_mes["Medio_Pago"] == "Efectivo")]["Monto"].sum() - \
+                       df_mes[(df_mes["Tipo"] == "Salida / Gasto") & (df_mes["Medio_Pago"] == "Efectivo")]["Monto"].sum()
+            dig_mes = df_mes[(df_mes["Tipo"] == "Entrada (Venta)") & (df_mes["Medio_Pago"] == "Transferencia / Mercado Pago")]["Monto"].sum() - \
+                      df_mes[(df_mes["Tipo"] == "Salida / Gasto") & (df_mes["Medio_Pago"] == "Transferencia / Mercado Pago")]["Monto"].sum()
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Ventas / Entradas del
